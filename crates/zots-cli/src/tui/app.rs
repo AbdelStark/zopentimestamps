@@ -178,7 +178,7 @@ impl App {
             // Spawn initial sync task to get balance
             let tx = task_tx.clone();
             let cfg = config.clone().unwrap();
-            tokio::spawn(async move {
+            spawn_wallet_task(move || async move {
                 run_initial_sync_task(tx, cfg).await;
             });
             ("Syncing wallet...".to_string(), true)
@@ -489,7 +489,7 @@ impl App {
         let algorithm = self.hash_algorithm;
 
         // Spawn background task
-        tokio::spawn(async move {
+        spawn_wallet_task(move || async move {
             run_stamp_task(tx, config, hash_bytes, output_path, network, algorithm).await;
         });
     }
@@ -512,7 +512,7 @@ impl App {
 
         let tx = self.task_tx.clone();
 
-        tokio::spawn(async move {
+        spawn_wallet_task(move || async move {
             run_sync_task(tx, config).await;
         });
     }
@@ -927,6 +927,20 @@ async fn run_sync_task(tx: mpsc::Sender<TaskMessage>, config: ZcashConfig) {
             balance,
         })
         .await;
+}
+
+/// Run a wallet task in the background.
+///
+/// Wallet futures from zcash_client_backend 0.26 (e.g. `sync::run`) are not
+/// `Send`, so they cannot go through `tokio::spawn`. The future is built and
+/// driven on a dedicated blocking thread instead.
+fn spawn_wallet_task<F, Fut>(make_future: F)
+where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()>,
+{
+    let handle = tokio::runtime::Handle::current();
+    tokio::task::spawn_blocking(move || handle.block_on(make_future()));
 }
 
 /// Background task for initial wallet sync (silent, at app startup)

@@ -1,0 +1,14 @@
+# Build settings so `cargo build --release -p zots-cli` works in one command on Windows.
+#
+# aws-lc-sys (TLS crypto, via rustls) needs NASM and CMake on x86_64 Windows:
+# - AWS_LC_SYS_PREBUILT_NASM uses the NASM objects shipped inside the crate, so
+#   NASM does not have to be installed.
+# - CMAKE points at the CMake that ships with Visual Studio 2022 Build Tools
+#   (workload Microsoft.VisualStudio.Workload.VCTools with --includeRecommended).
+#   This path is Windows-specific, and Cargo applies [env] on every platform.
+#   [env] does not override variables that are already set, so elsewhere (or if
+#   Build Tools live in another folder) set CMAKE in the environment, e.g.
+#   `CMAKE=cmake cargo build`.
+[env]
+AWS_LC_SYS_PREBUILT_NASM = "1"
+CMAKE = 'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe'
