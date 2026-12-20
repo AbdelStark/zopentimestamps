@@ -6,25 +6,25 @@
 use std::collections::HashMap;
 
 use bip0039::{English, Mnemonic};
-use rand_core::OsRng;
+use rand10::rand_core::UnwrapErr;
+use rand10::rngs::SysRng;
 use tonic::transport::{Channel, ClientTlsConfig};
 use tracing::{debug, info, warn};
-use zcash_client_backend::data_api::wallet::input_selection::GreedyInputSelector;
 use zcash_client_backend::data_api::wallet::{
-    ConfirmationsPolicy, SpendingKeys, create_proposed_transactions, propose_shielding,
+    ConfirmationsPolicy, SpendingKeys, create_proposed_transactions,
     propose_standard_transfer_to_address,
 };
 use zcash_client_backend::data_api::{AccountBirthday, AccountPurpose, WalletRead, WalletWrite};
 use zcash_client_backend::decrypt_transaction;
-use zcash_client_backend::fees::standard::SingleOutputChangeStrategy;
-use zcash_client_backend::fees::{DustOutputPolicy, StandardFeeRule};
+use zcash_client_backend::fees::StandardFeeRule;
 use zcash_client_backend::keys::UnifiedSpendingKey;
+use zcash_client_backend::proposal::MaxTransactionSize;
 use zcash_client_backend::proto::service::{
     self, ChainSpec, RawTransaction, TxFilter, compact_tx_streamer_client::CompactTxStreamerClient,
 };
 use zcash_client_backend::sync::run as sync_run;
 use zcash_client_backend::wallet::OvkPolicy;
-use zcash_client_memory::MemBlockCache;
+use crate::block_cache::MemBlockCache;
 use zcash_client_sqlite::WalletDb;
 use zcash_client_sqlite::error::SqliteClientError;
 use zcash_client_sqlite::util::SystemClock;
@@ -32,8 +32,8 @@ use zcash_client_sqlite::wallet::init::init_wallet_db;
 use zcash_keys::keys::UnifiedFullViewingKey;
 use zcash_primitives::transaction::Transaction;
 use zcash_proofs::prover::LocalTxProver;
-use zcash_protocol::ShieldedProtocol;
-use zcash_protocol::consensus::{BlockHeight, BranchId, TEST_NETWORK};
+use zcash_protocol::ShieldedPool;
+use zcash_protocol::consensus::{BlockHeight, BranchId, NetworkUpgrade, Parameters, TEST_NETWORK};
 use zcash_protocol::memo::MemoBytes;
 use zcash_protocol::value::Zatoshis;
 use zip32::AccountId;
@@ -76,6 +76,8 @@ pub struct BalanceBreakdown {
     pub sapling: u64,
     /// Orchard pool balance in zatoshis
     pub orchard: u64,
+    /// Ironwood pool balance in zatoshis (NU6.3+; uses Orchard keys)
+    pub ironwood: u64,
 }
 
 /// Result of verifying a timestamp transaction
@@ -103,8 +105,23 @@ pub struct TransactionRecord {
     pub memo: Option<String>,
 }
 
+/// OS randomness source, infallible wrapper as required by `WalletDb` (rand 0.10).
+type ZotsRng = UnwrapErr<SysRng>;
+
 type ZotsWalletDb =
-    WalletDb<rusqlite::Connection, zcash_protocol::consensus::TestNetwork, SystemClock, OsRng>;
+    WalletDb<rusqlite::Connection, zcash_protocol::consensus::TestNetwork, SystemClock, ZotsRng>;
+
+/// Pool that receives change from a timestamp transaction at `height`.
+///
+/// Since NU6.3 the Orchard pool no longer accepts deposits (Ironwood replaces it,
+/// using the same Orchard keys), and since NU8 Sapling deposits are frozen.
+fn change_pool_at(height: BlockHeight) -> ShieldedPool {
+    if TEST_NETWORK.is_nu_active(NetworkUpgrade::Nu6_3, height) {
+        ShieldedPool::Ironwood
+    } else {
+        ShieldedPool::Orchard
+    }
+}
 
 /// Helper to build and sign transaction with proper type annotations
 fn build_and_sign_transaction(
@@ -117,6 +134,7 @@ fn build_and_sign_transaction(
         zcash_client_sqlite::ReceivedNoteId,
     >,
 ) -> anyhow::Result<::nonempty::NonEmpty<zcash_protocol::TxId>> {
+    let mut rng = UnwrapErr(SysRng);
     create_proposed_transactions::<
         ZotsWalletDb,
         zcash_protocol::consensus::TestNetwork,
@@ -130,11 +148,14 @@ fn build_and_sign_transaction(
     >(
         db,
         params,
+        &SystemClock,
+        &mut rng,
         prover,
         prover,
         spending_keys,
         OvkPolicy::Sender,
         proposal,
+        None, // default expiry height
     )
     .map_err(|e| anyhow::anyhow!("Failed to create transaction: {e:?}"))
 }
@@ -162,7 +183,7 @@ impl ZotsWallet {
 
         // Initialize wallet database
         let db_path = config.wallet_db_path();
-        let mut db = WalletDb::for_path(&db_path, TEST_NETWORK, SystemClock, OsRng)?;
+        let mut db = WalletDb::for_path(&db_path, TEST_NETWORK, SystemClock, UnwrapErr(SysRng))?;
         init_wallet_db(&mut db, None)?;
 
         // Connect to lightwalletd with TLS
@@ -290,6 +311,8 @@ impl ZotsWallet {
                         u64::from(balance.unshielded_balance().spendable_value());
                     breakdown.sapling += u64::from(balance.sapling_balance().spendable_value());
                     breakdown.orchard += u64::from(balance.orchard_balance().spendable_value());
+                    breakdown.ironwood +=
+                        u64::from(balance.ironwood_balance().spendable_value());
                 }
                 Ok(breakdown)
             }
@@ -362,36 +385,8 @@ impl ZotsWallet {
     /// Moves funds from transparent pool to shielded Orchard pool.
     #[allow(dead_code)]
     pub async fn shield_transparent_funds(&mut self) -> anyhow::Result<String> {
-        let accounts = self.db.get_account_ids()?;
-        let account_id = accounts
-            .first()
-            .ok_or_else(|| anyhow::anyhow!("No account found"))?;
-
-        // Create change strategy for shielding
-        let dust_policy = DustOutputPolicy::default();
-        let change_strategy = SingleOutputChangeStrategy::new(
-            StandardFeeRule::Zip317,
-            None,
-            ShieldedProtocol::Orchard,
-            dust_policy,
-        );
-
-        let input_selector = GreedyInputSelector::<ZotsWalletDb>::new();
-
-        // Propose shielding
-        let _proposal = propose_shielding::<_, _, _, _, SqliteClientError>(
-            &mut self.db,
-            &TEST_NETWORK,
-            &input_selector,
-            &change_strategy,
-            Zatoshis::ZERO,
-            &[],
-            *account_id,
-            ConfirmationsPolicy::MIN,
-        )
-        .map_err(|e| anyhow::anyhow!("Failed to propose shielding: {e:?}"))?;
-
-        // TODO: Implement full transaction building with zk-SNARK provers
+        // Shielding was never implemented (the proposal was built and discarded).
+        // TODO: implement with `propose_shielding_to_pool` + `create_proposed_transactions`.
         Err(anyhow::anyhow!(
             "Shielding requires zk-SNARK provers (not yet integrated).\n\
             Please use Zingo or zcashd to shield your funds."
@@ -417,26 +412,33 @@ impl ZotsWallet {
 
         // Check balance - iterate over all account balances (consistent with get_balance_breakdown)
         let summary = self.db.get_wallet_summary(ConfirmationsPolicy::MIN)?;
-        let (transparent_balance, orchard_balance, sapling_balance) = match &summary {
-            Some(s) => {
-                let mut transparent = 0u64;
-                let mut orchard = 0u64;
-                let mut sapling = 0u64;
-                for balance in s.account_balances().values() {
-                    transparent += u64::from(balance.unshielded_balance().spendable_value());
-                    orchard += u64::from(balance.orchard_balance().spendable_value());
-                    sapling += u64::from(balance.sapling_balance().spendable_value());
+        let (transparent_balance, orchard_balance, sapling_balance, ironwood_balance) =
+            match &summary {
+                Some(s) => {
+                    let mut transparent = 0u64;
+                    let mut orchard = 0u64;
+                    let mut sapling = 0u64;
+                    let mut ironwood = 0u64;
+                    for balance in s.account_balances().values() {
+                        transparent += u64::from(balance.unshielded_balance().spendable_value());
+                        orchard += u64::from(balance.orchard_balance().spendable_value());
+                        sapling += u64::from(balance.sapling_balance().spendable_value());
+                        ironwood += u64::from(balance.ironwood_balance().spendable_value());
+                    }
+                    (transparent, orchard, sapling, ironwood)
                 }
-                (transparent, orchard, sapling)
-            }
-            None => (0, 0, 0),
-        };
+                None => (0, 0, 0, 0),
+            };
 
-        let total_shielded = orchard_balance + sapling_balance;
+        let total_shielded = orchard_balance + sapling_balance + ironwood_balance;
         let min_required = 20000u64; // ZIP-317 minimum fee
         debug!(
             transparent_balance,
-            orchard_balance, sapling_balance, total_shielded, "Wallet balance snapshot (zatoshis)"
+            orchard_balance,
+            sapling_balance,
+            ironwood_balance,
+            total_shielded,
+            "Wallet balance snapshot (zatoshis)"
         );
 
         // Need shielded funds to send memo
@@ -476,6 +478,7 @@ impl ZotsWallet {
         // Create proposal for self-send with memo
         // Send dust amount (just to carry the memo)
         let dust_amount = Zatoshis::from_u64(10000).unwrap(); // 0.0001 ZEC
+        let change_pool = change_pool_at(BlockHeight::from_u32(self.get_block_height().await? as u32));
 
         let proposal = propose_standard_transfer_to_address::<_, _, SqliteClientError>(
             &mut self.db,
@@ -487,7 +490,10 @@ impl ZotsWallet {
             dust_amount,
             Some(memo),
             None, // no change memo
-            ShieldedProtocol::Orchard,
+            change_pool,
+            MaxTransactionSize::default(),
+            None, // no input locking
+            None, // tx version implied by target height
         )
         .map_err(|e| anyhow::anyhow!("Failed to create transaction proposal: {e:?}"))?;
         debug!("Proposal created for self-send with memo");
@@ -577,20 +583,22 @@ impl ZotsWallet {
 
         // Check balance - iterate over all account balances (consistent with get_balance_breakdown)
         let summary = self.db.get_wallet_summary(ConfirmationsPolicy::MIN)?;
-        let (orchard_balance, sapling_balance) = match &summary {
+        let (orchard_balance, sapling_balance, ironwood_balance) = match &summary {
             Some(s) => {
                 let mut orchard = 0u64;
                 let mut sapling = 0u64;
+                let mut ironwood = 0u64;
                 for balance in s.account_balances().values() {
                     orchard += u64::from(balance.orchard_balance().spendable_value());
                     sapling += u64::from(balance.sapling_balance().spendable_value());
+                    ironwood += u64::from(balance.ironwood_balance().spendable_value());
                 }
-                (orchard, sapling)
+                (orchard, sapling, ironwood)
             }
-            None => (0, 0),
+            None => (0, 0, 0),
         };
 
-        let total_shielded = orchard_balance + sapling_balance;
+        let total_shielded = orchard_balance + sapling_balance + ironwood_balance;
         let min_required = amount_zatoshi + 20000; // amount + ZIP-317 fee estimate
         debug!(
             orchard_balance,
@@ -627,6 +635,7 @@ impl ZotsWallet {
         // Create proposal
         let send_amount =
             Zatoshis::from_u64(amount_zatoshi).map_err(|_| anyhow::anyhow!("Invalid amount"))?;
+        let change_pool = change_pool_at(BlockHeight::from_u32(self.get_block_height().await? as u32));
 
         let proposal = propose_standard_transfer_to_address::<_, _, SqliteClientError>(
             &mut self.db,
@@ -638,7 +647,10 @@ impl ZotsWallet {
             send_amount,
             Some(memo_bytes),
             None,
-            ShieldedProtocol::Orchard,
+            change_pool,
+            MaxTransactionSize::default(),
+            None,
+            None,
         )
         .map_err(|e| anyhow::anyhow!("Failed to create transaction proposal: {e:?}"))?;
 
@@ -831,6 +843,68 @@ impl ZotsWallet {
         expected_hash: &[u8; 32],
         block_height: Option<u32>,
     ) -> anyhow::Result<VerificationResult> {
+        let ufvk = self.unified_full_viewing_key()?;
+        verify_with_client(&mut self.client, ufvk, txid_bytes, expected_hash, block_height).await
+    }
+
+    /// The account's unified full viewing key, derived from the seed.
+    ///
+    /// Whoever holds it can decrypt every transaction of this wallet (incoming
+    /// and outgoing, with memos) but cannot spend.
+    pub fn unified_full_viewing_key(&self) -> anyhow::Result<UnifiedFullViewingKey> {
+        let usk = UnifiedSpendingKey::from_seed(&TEST_NETWORK, &self.seed, AccountId::ZERO)
+            .map_err(|e| anyhow::anyhow!("Failed to derive spending key: {e:?}"))?;
+        Ok(usk.to_unified_full_viewing_key())
+    }
+
+    /// The account's unified full viewing key, encoded (ZIP 316, testnet).
+    pub fn encoded_unified_full_viewing_key(&self) -> anyhow::Result<String> {
+        self.unified_full_viewing_key()?
+            .encode(&TEST_NETWORK)
+            .map_err(|e| anyhow::anyhow!("Failed to encode viewing key: {e:?}"))
+    }
+}
+
+/// Connect to lightwalletd over TLS.
+async fn connect_lightwalletd(url: &str) -> anyhow::Result<CompactTxStreamerClient<Channel>> {
+    let tls_config = ClientTlsConfig::new().with_native_roots();
+    let channel = tonic::transport::Endpoint::from_shared(url.to_string())?
+        .tls_config(tls_config)?
+        .connect()
+        .await?;
+    Ok(CompactTxStreamerClient::new(channel))
+}
+
+/// Decode an encoded unified full viewing key for testnet.
+pub fn decode_ufvk(encoded: &str) -> anyhow::Result<UnifiedFullViewingKey> {
+    UnifiedFullViewingKey::decode(&TEST_NETWORK, encoded.trim())
+        .map_err(|e| anyhow::anyhow!("Invalid unified full viewing key: {e:?}"))
+}
+
+/// Verify a timestamp transaction with only a viewing key.
+///
+/// Needs no seed and no wallet database: it fetches the transaction from
+/// lightwalletd and decrypts its outputs with `ufvk`. Anyone the issuer gave
+/// its viewing key to can run this independently of the issuer.
+pub async fn verify_timestamp_tx_with_ufvk(
+    lightwalletd_url: &str,
+    ufvk: &UnifiedFullViewingKey,
+    txid_bytes: &[u8; 32],
+    expected_hash: &[u8; 32],
+    block_height: Option<u32>,
+) -> anyhow::Result<VerificationResult> {
+    let mut client = connect_lightwalletd(lightwalletd_url).await?;
+    verify_with_client(&mut client, ufvk.clone(), txid_bytes, expected_hash, block_height).await
+}
+
+async fn verify_with_client(
+    client: &mut CompactTxStreamerClient<Channel>,
+    ufvk: UnifiedFullViewingKey,
+    txid_bytes: &[u8; 32],
+    expected_hash: &[u8; 32],
+    block_height: Option<u32>,
+) -> anyhow::Result<VerificationResult> {
+    {
         info!("Verifying timestamp transaction");
         debug!(
             block_height,
@@ -846,8 +920,7 @@ impl ZotsWallet {
             hash: txid_bytes.to_vec(),
         };
 
-        let response = self
-            .client
+        let response = client
             .get_transaction(tx_filter)
             .await
             .map_err(|e| anyhow::anyhow!("Failed to fetch transaction: {e:?}"))?;
@@ -862,15 +935,24 @@ impl ZotsWallet {
             });
         }
 
-        // Parse the raw transaction
-        let tx = Transaction::read(&raw_tx.data[..], BranchId::Nu6)
+        // Parse the raw transaction with the consensus branch of the block it was
+        // mined in (lightwalletd reports it), falling back to the proof's height
+        // and then the current tip. A hard-coded branch breaks after each upgrade.
+        let parse_height = if raw_tx.height > 0 && raw_tx.height < u64::from(u32::MAX) {
+            Some(raw_tx.height as u32)
+        } else {
+            block_height
+        };
+        let parse_height = match parse_height {
+            Some(h) => BlockHeight::from_u32(h),
+            None => BlockHeight::from_u32(
+                client.get_latest_block(ChainSpec::default()).await?.into_inner().height as u32,
+            ),
+        };
+        let branch_id = BranchId::for_height(&TEST_NETWORK, parse_height);
+        let tx = Transaction::read(&raw_tx.data[..], branch_id)
             .map_err(|e| anyhow::anyhow!("Failed to parse transaction: {e:?}"))?;
         debug!("Transaction parsed; scanning outputs for memo");
-
-        // Get the viewing key for decryption
-        let usk = UnifiedSpendingKey::from_seed(&TEST_NETWORK, &self.seed, AccountId::ZERO)
-            .map_err(|e| anyhow::anyhow!("Failed to derive spending key: {e:?}"))?;
-        let ufvk = usk.to_unified_full_viewing_key();
 
         // Create a map of viewing keys for decrypt_transaction
         let mut ufvks: HashMap<u32, UnifiedFullViewingKey> = HashMap::new();
@@ -878,11 +960,11 @@ impl ZotsWallet {
 
         // Get block height for decryption context
         let mined_height = block_height.map(BlockHeight::from_u32);
-        let chain_tip = self
-            .get_block_height()
+        let chain_tip = client
+            .get_latest_block(ChainSpec::default())
             .await
             .ok()
-            .map(|h| BlockHeight::from_u32(h as u32));
+            .map(|r| BlockHeight::from_u32(r.into_inner().height as u32));
 
         // Decrypt the transaction to extract memos
         let decrypted = decrypt_transaction(&TEST_NETWORK, mined_height, chain_tip, &tx, &ufvks);
@@ -915,8 +997,25 @@ impl ZotsWallet {
             }
         }
 
+        // Check Ironwood outputs (NU6.3+: new shielded outputs land in Ironwood,
+        // decrypted with the same Orchard keys)
+        for output in decrypted.ironwood_outputs() {
+            if let Some(hash) = parse_timestamp_memo(output.memo().as_slice())
+                && hash == *expected_hash
+            {
+                info!("Found matching memo in Ironwood output");
+                return Ok(VerificationResult {
+                    valid: true,
+                    memo_hash: Some(hash),
+                    error: None,
+                });
+            }
+        }
+
         // If we have decrypted outputs but none match, verification failed
-        let total_outputs = decrypted.sapling_outputs().len() + decrypted.orchard_outputs().len();
+        let total_outputs = decrypted.sapling_outputs().len()
+            + decrypted.orchard_outputs().len()
+            + decrypted.ironwood_outputs().len();
         debug!(total_outputs, "No matching memo found in decrypted outputs");
 
         if total_outputs > 0 {
@@ -937,5 +1036,43 @@ impl ZotsWallet {
                 ),
             })
         }
+    }
+}
+
+#[cfg(test)]
+mod ufvk_tests {
+    use super::*;
+    use zcash_protocol::consensus::MAIN_NETWORK;
+
+    /// The public BIP-39 test vector ("abandon" x23 + "art"): not a real wallet.
+    const TEST_PHRASE: &str = "abandon abandon abandon abandon abandon abandon abandon abandon \
+        abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon \
+        abandon abandon abandon abandon abandon art";
+
+    fn test_ufvk() -> UnifiedFullViewingKey {
+        let seed = Mnemonic::<English>::from_phrase(TEST_PHRASE).unwrap().to_seed("");
+        UnifiedSpendingKey::from_seed(&TEST_NETWORK, &seed, AccountId::ZERO)
+            .unwrap()
+            .to_unified_full_viewing_key()
+    }
+
+    #[test]
+    fn decode_ufvk_round_trips_a_testnet_key() {
+        let encoded = test_ufvk().encode(&TEST_NETWORK).unwrap();
+        assert!(encoded.starts_with("uviewtest1"));
+        let decoded = decode_ufvk(&format!("  {encoded}\n")).unwrap();
+        assert_eq!(decoded.encode(&TEST_NETWORK).unwrap(), encoded);
+    }
+
+    #[test]
+    fn decode_ufvk_rejects_garbage_and_mainnet_keys() {
+        assert!(decode_ufvk("uviewtest1notakey").is_err());
+        let seed = Mnemonic::<English>::from_phrase(TEST_PHRASE).unwrap().to_seed("");
+        let mainnet = UnifiedSpendingKey::from_seed(&MAIN_NETWORK, &seed, AccountId::ZERO)
+            .unwrap()
+            .to_unified_full_viewing_key()
+            .encode(&MAIN_NETWORK)
+            .unwrap();
+        assert!(decode_ufvk(&mainnet).is_err());
     }
 }

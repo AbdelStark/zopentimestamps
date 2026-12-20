@@ -9,9 +9,9 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
-rust-version = "1.88.0"
+rust-version = "1.91.0"
 license = "MIT"
 repository = "https://github.com/AbdelStark/zopentimestamps"
 homepage = "https://github.com/AbdelStark/zopentimestamps"
@@ -31,16 +31,15 @@ anyhow = "1.0"
 # Async
 tokio = { version = "1", features = ["full"] }
 
-# Zcash - pinned to known working rev
-zcash_client_backend = { git = "https://github.com/zcash/librustzcash.git", rev = "9f47de6", features = ["lightwalletd-tonic-transport", "transparent-inputs", "orchard"] }
-zcash_client_sqlite = { git = "https://github.com/zcash/librustzcash.git", rev = "9f47de6", features = ["transparent-inputs", "unstable", "orchard"] }
-zcash_client_memory = { git = "https://github.com/zcash/librustzcash.git", rev = "9f47de6", features = ["transparent-inputs", "orchard"] }
-zcash_protocol = { git = "https://github.com/zcash/librustzcash.git", rev = "9f47de6" }
-zcash_address = { git = "https://github.com/zcash/librustzcash.git", rev = "9f47de6" }
-zcash_proofs = { git = "https://github.com/zcash/librustzcash.git", rev = "9f47de6", features = ["bundled-prover"] }
-zcash_keys = { git = "https://github.com/zcash/librustzcash.git", rev = "9f47de6", features = ["orchard", "sapling", "transparent-inputs"] }
-zcash_transparent = { git = "https://github.com/zcash/librustzcash.git", rev = "9f47de6" }
-zcash_primitives = { git = "https://github.com/zcash/librustzcash.git", rev = "9f47de6" }
+# Zcash - latest crates.io releases with NU8 support (Dec 2026)
+zcash_client_backend = { version = "0.26.0", features = ["lightwalletd-tonic-transport", "sync", "transparent-inputs", "orchard"] }
+zcash_client_sqlite = { version = "0.24.0", features = ["transparent-inputs", "unstable", "orchard"] }
+zcash_protocol = "0.12.1"
+zcash_address = "0.15.1"
+zcash_proofs = { version = "0.32.0", features = ["bundled-prover"] }
+zcash_keys = { version = "0.18.1", features = ["orchard", "sapling", "transparent-inputs"] }
+zcash_transparent = "0.13.1"
+zcash_primitives = "0.32.1"
 
 # gRPC
 tonic = { version = "0.14", features = ["tls-native-roots"] }
@@ -59,7 +58,7 @@ crossterm = "0.28"
 bip0039 = "0.12"
 rand = "0.8"
 rand_core = "0.6"
-zip32 = "0.2"
+zip32 = "0.3"
 blake3 = "1.5"
 qrcode = { version = "0.14", default-features = false }
 

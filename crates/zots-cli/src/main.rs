@@ -66,7 +66,7 @@ async fn main() -> anyhow::Result<()> {
             qr,
             no_wait,
         } => commands::stamp::run(file, hash, output, hash_algorithm.into(), qr, no_wait).await,
-        Commands::Verify { proof, file } => commands::verify::run(proof, file).await,
+        Commands::Verify { proof, file, ufvk } => commands::verify::run(proof, file, ufvk).await,
         Commands::Info { proof } => commands::info::run(proof),
         Commands::Encode { input, qr } => commands::encode::run(input, qr),
         Commands::Decode { compact, output } => commands::decode::run(compact, output),
@@ -75,6 +75,7 @@ async fn main() -> anyhow::Result<()> {
             WalletCommands::Balance => commands::wallet::balance().await,
             WalletCommands::Address => commands::wallet::address().await,
             WalletCommands::Info => commands::wallet::info().await,
+            WalletCommands::Ufvk => commands::wallet::ufvk().await,
         },
         Commands::Nostr { command } => match command {
             NostrCommands::Publish { proof } => commands::nostr::publish(proof).await,

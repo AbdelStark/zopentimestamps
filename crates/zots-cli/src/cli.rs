@@ -69,6 +69,11 @@ pub enum Commands {
         /// Original file to verify against (optional)
         #[arg(short, long)]
         file: Option<PathBuf>,
+
+        /// Verify with the issuer's unified full viewing key (uviewtest1...)
+        /// instead of a wallet seed. Needs no ZOTS_SEED and no wallet.
+        #[arg(long, value_name = "UFVK")]
+        ufvk: Option<String>,
     },
 
     /// Display proof information
@@ -142,6 +147,10 @@ pub enum WalletCommands {
 
     /// Show wallet info (height, balance, address)
     Info,
+
+    /// Print the unified full viewing key, for independent verification.
+    /// It lets anyone read this wallet's transactions and memos (not spend).
+    Ufvk,
 }
 
 #[derive(Subcommand)]

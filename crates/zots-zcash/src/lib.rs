@@ -52,6 +52,7 @@
 //! Currently supports Zcash testnet via lightwalletd servers.
 //! Mainnet support is intentionally disabled for safety.
 
+pub mod block_cache;
 pub mod config;
 pub mod memo;
 pub mod wallet;
