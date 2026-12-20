@@ -68,6 +68,18 @@ pub async fn address() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Print the wallet's unified full viewing key on its own line of stdout.
+///
+/// Only the key goes to stdout, so `zots wallet ufvk > issuer.ufvk` saves it.
+/// The key reveals every transaction and memo of this wallet; share it only
+/// as deliberately as the stamps it lets people check.
+pub async fn ufvk() -> anyhow::Result<()> {
+    let config = ZcashConfig::from_env()?;
+    let wallet = ZotsWallet::new(config).await?;
+    println!("{}", wallet.encoded_unified_full_viewing_key()?);
+    Ok(())
+}
+
 pub async fn info() -> anyhow::Result<()> {
     print_header("Wallet Info");
 

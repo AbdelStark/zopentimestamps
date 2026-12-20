@@ -88,6 +88,14 @@ impl ZcashConfig {
         })
     }
 
+    /// The lightwalletd URL from `ZOTS_LIGHTWALLETD` (or its default), without
+    /// requiring a seed. Used by viewing-key verification.
+    pub fn lightwalletd_url_from_env() -> String {
+        dotenvy::dotenv().ok();
+        std::env::var("ZOTS_LIGHTWALLETD")
+            .unwrap_or_else(|_| "https://testnet.zec.rocks:443".to_string())
+    }
+
     /// Get the path to the wallet database file
     pub fn wallet_db_path(&self) -> PathBuf {
         self.data_dir.join("wallet.db")

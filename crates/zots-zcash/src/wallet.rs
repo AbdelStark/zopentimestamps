@@ -843,6 +843,68 @@ impl ZotsWallet {
         expected_hash: &[u8; 32],
         block_height: Option<u32>,
     ) -> anyhow::Result<VerificationResult> {
+        let ufvk = self.unified_full_viewing_key()?;
+        verify_with_client(&mut self.client, ufvk, txid_bytes, expected_hash, block_height).await
+    }
+
+    /// The account's unified full viewing key, derived from the seed.
+    ///
+    /// Whoever holds it can decrypt every transaction of this wallet (incoming
+    /// and outgoing, with memos) but cannot spend.
+    pub fn unified_full_viewing_key(&self) -> anyhow::Result<UnifiedFullViewingKey> {
+        let usk = UnifiedSpendingKey::from_seed(&TEST_NETWORK, &self.seed, AccountId::ZERO)
+            .map_err(|e| anyhow::anyhow!("Failed to derive spending key: {e:?}"))?;
+        Ok(usk.to_unified_full_viewing_key())
+    }
+
+    /// The account's unified full viewing key, encoded (ZIP 316, testnet).
+    pub fn encoded_unified_full_viewing_key(&self) -> anyhow::Result<String> {
+        self.unified_full_viewing_key()?
+            .encode(&TEST_NETWORK)
+            .map_err(|e| anyhow::anyhow!("Failed to encode viewing key: {e:?}"))
+    }
+}
+
+/// Connect to lightwalletd over TLS.
+async fn connect_lightwalletd(url: &str) -> anyhow::Result<CompactTxStreamerClient<Channel>> {
+    let tls_config = ClientTlsConfig::new().with_native_roots();
+    let channel = tonic::transport::Endpoint::from_shared(url.to_string())?
+        .tls_config(tls_config)?
+        .connect()
+        .await?;
+    Ok(CompactTxStreamerClient::new(channel))
+}
+
+/// Decode an encoded unified full viewing key for testnet.
+pub fn decode_ufvk(encoded: &str) -> anyhow::Result<UnifiedFullViewingKey> {
+    UnifiedFullViewingKey::decode(&TEST_NETWORK, encoded.trim())
+        .map_err(|e| anyhow::anyhow!("Invalid unified full viewing key: {e:?}"))
+}
+
+/// Verify a timestamp transaction with only a viewing key.
+///
+/// Needs no seed and no wallet database: it fetches the transaction from
+/// lightwalletd and decrypts its outputs with `ufvk`. Anyone the issuer gave
+/// its viewing key to can run this independently of the issuer.
+pub async fn verify_timestamp_tx_with_ufvk(
+    lightwalletd_url: &str,
+    ufvk: &UnifiedFullViewingKey,
+    txid_bytes: &[u8; 32],
+    expected_hash: &[u8; 32],
+    block_height: Option<u32>,
+) -> anyhow::Result<VerificationResult> {
+    let mut client = connect_lightwalletd(lightwalletd_url).await?;
+    verify_with_client(&mut client, ufvk.clone(), txid_bytes, expected_hash, block_height).await
+}
+
+async fn verify_with_client(
+    client: &mut CompactTxStreamerClient<Channel>,
+    ufvk: UnifiedFullViewingKey,
+    txid_bytes: &[u8; 32],
+    expected_hash: &[u8; 32],
+    block_height: Option<u32>,
+) -> anyhow::Result<VerificationResult> {
+    {
         info!("Verifying timestamp transaction");
         debug!(
             block_height,
@@ -858,8 +920,7 @@ impl ZotsWallet {
             hash: txid_bytes.to_vec(),
         };
 
-        let response = self
-            .client
+        let response = client
             .get_transaction(tx_filter)
             .await
             .map_err(|e| anyhow::anyhow!("Failed to fetch transaction: {e:?}"))?;
@@ -884,17 +945,14 @@ impl ZotsWallet {
         };
         let parse_height = match parse_height {
             Some(h) => BlockHeight::from_u32(h),
-            None => BlockHeight::from_u32(self.get_block_height().await? as u32),
+            None => BlockHeight::from_u32(
+                client.get_latest_block(ChainSpec::default()).await?.into_inner().height as u32,
+            ),
         };
         let branch_id = BranchId::for_height(&TEST_NETWORK, parse_height);
         let tx = Transaction::read(&raw_tx.data[..], branch_id)
             .map_err(|e| anyhow::anyhow!("Failed to parse transaction: {e:?}"))?;
         debug!("Transaction parsed; scanning outputs for memo");
-
-        // Get the viewing key for decryption
-        let usk = UnifiedSpendingKey::from_seed(&TEST_NETWORK, &self.seed, AccountId::ZERO)
-            .map_err(|e| anyhow::anyhow!("Failed to derive spending key: {e:?}"))?;
-        let ufvk = usk.to_unified_full_viewing_key();
 
         // Create a map of viewing keys for decrypt_transaction
         let mut ufvks: HashMap<u32, UnifiedFullViewingKey> = HashMap::new();
@@ -902,11 +960,11 @@ impl ZotsWallet {
 
         // Get block height for decryption context
         let mined_height = block_height.map(BlockHeight::from_u32);
-        let chain_tip = self
-            .get_block_height()
+        let chain_tip = client
+            .get_latest_block(ChainSpec::default())
             .await
             .ok()
-            .map(|h| BlockHeight::from_u32(h as u32));
+            .map(|r| BlockHeight::from_u32(r.into_inner().height as u32));
 
         // Decrypt the transaction to extract memos
         let decrypted = decrypt_transaction(&TEST_NETWORK, mined_height, chain_tip, &tx, &ufvks);
@@ -978,5 +1036,43 @@ impl ZotsWallet {
                 ),
             })
         }
+    }
+}
+
+#[cfg(test)]
+mod ufvk_tests {
+    use super::*;
+    use zcash_protocol::consensus::MAIN_NETWORK;
+
+    /// The public BIP-39 test vector ("abandon" x23 + "art"): not a real wallet.
+    const TEST_PHRASE: &str = "abandon abandon abandon abandon abandon abandon abandon abandon \
+        abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon \
+        abandon abandon abandon abandon abandon art";
+
+    fn test_ufvk() -> UnifiedFullViewingKey {
+        let seed = Mnemonic::<English>::from_phrase(TEST_PHRASE).unwrap().to_seed("");
+        UnifiedSpendingKey::from_seed(&TEST_NETWORK, &seed, AccountId::ZERO)
+            .unwrap()
+            .to_unified_full_viewing_key()
+    }
+
+    #[test]
+    fn decode_ufvk_round_trips_a_testnet_key() {
+        let encoded = test_ufvk().encode(&TEST_NETWORK).unwrap();
+        assert!(encoded.starts_with("uviewtest1"));
+        let decoded = decode_ufvk(&format!("  {encoded}\n")).unwrap();
+        assert_eq!(decoded.encode(&TEST_NETWORK).unwrap(), encoded);
+    }
+
+    #[test]
+    fn decode_ufvk_rejects_garbage_and_mainnet_keys() {
+        assert!(decode_ufvk("uviewtest1notakey").is_err());
+        let seed = Mnemonic::<English>::from_phrase(TEST_PHRASE).unwrap().to_seed("");
+        let mainnet = UnifiedSpendingKey::from_seed(&MAIN_NETWORK, &seed, AccountId::ZERO)
+            .unwrap()
+            .to_unified_full_viewing_key()
+            .encode(&MAIN_NETWORK)
+            .unwrap();
+        assert!(decode_ufvk(&mainnet).is_err());
     }
 }

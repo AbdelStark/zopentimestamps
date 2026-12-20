@@ -12,9 +12,13 @@ use crate::output::*;
 use std::path::PathBuf;
 use tracing::{debug, info};
 use zots_core::{TimestampProof, hash_file_with, hash_to_hex};
-use zots_zcash::{ZcashConfig, ZotsWallet};
+use zots_zcash::{ZcashConfig, ZotsWallet, decode_ufvk, verify_timestamp_tx_with_ufvk};
 
-pub async fn run(proof_path: PathBuf, file: Option<PathBuf>) -> anyhow::Result<()> {
+pub async fn run(
+    proof_path: PathBuf,
+    file: Option<PathBuf>,
+    ufvk: Option<String>,
+) -> anyhow::Result<()> {
     print_header("Verifying Timestamp");
     info!("Starting verification for proof {}", proof_path.display());
 
@@ -65,16 +69,30 @@ pub async fn run(proof_path: PathBuf, file: Option<PathBuf>) -> anyhow::Result<(
         att.network
     );
 
-    let config = ZcashConfig::from_env()?;
-    let mut wallet = ZotsWallet::new(config).await?;
-    wallet.init_account().await?;
-
     // Convert txid from hex string to bytes
     let txid_bytes = att.txid_bytes()?;
 
-    let result = wallet
-        .verify_timestamp_tx(&txid_bytes, &proof_hash_bytes, Some(att.block_height))
-        .await?;
+    let result = if let Some(encoded) = ufvk {
+        // Independent path: the issuer's viewing key only. No seed, no wallet
+        // database, so ZOTS_SEED is not read.
+        let key = decode_ufvk(&encoded)?;
+        print_info("Key", "issuer viewing key (no seed)");
+        verify_timestamp_tx_with_ufvk(
+            &ZcashConfig::lightwalletd_url_from_env(),
+            &key,
+            &txid_bytes,
+            &proof_hash_bytes,
+            Some(att.block_height),
+        )
+        .await?
+    } else {
+        let config = ZcashConfig::from_env()?;
+        let mut wallet = ZotsWallet::new(config).await?;
+        wallet.init_account().await?;
+        wallet
+            .verify_timestamp_tx(&txid_bytes, &proof_hash_bytes, Some(att.block_height))
+            .await?
+    };
 
     if result.valid {
         println!();
